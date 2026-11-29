@@ -134,6 +134,10 @@ pub struct WgpuRenderDevice {
     render_targets: HashMap<RenderTargetHandle, GpuRenderTarget>,
 
     target_view: Option<wgpu::TextureView>,
+    // When set, the first onscreen render pass of each phase clears `target_view`
+    // to this color instead of loading its previous contents.
+    onscreen_clear: Option<wgpu::Color>,
+    onscreen_color_cleared: bool,
     // Onscreen draws clip with the stencil too (e.g. ScrollViewer viewports).
     onscreen_stencil: Option<GpuStencil>,
     // Noesis assumes a zeroed stencil, so the first draw into a target after
@@ -395,6 +399,8 @@ impl WgpuRenderDevice {
             textures: HashMap::new(),
             render_targets: HashMap::new(),
             target_view: None,
+            onscreen_clear: None,
+            onscreen_color_cleared: false,
             onscreen_stencil: None,
             onscreen_stencil_cleared: false,
             current_rt_stencil_cleared: false,
@@ -513,7 +519,21 @@ impl WgpuRenderDevice {
             self.onscreen_stencil_cleared = false;
         }
         self.pass = None;
+        self.onscreen_color_cleared = false;
         self.target_view = Some(view);
+    }
+
+    /// Configures whether each onscreen phase clears the target set by
+    /// [`set_onscreen_target`](Self::set_onscreen_target) before drawing.
+    ///
+    /// By default (`None`), onscreen passes load the target's existing pixels
+    /// so UI composites directly over a scene already rendered into it. Setting
+    /// `Some(color)` (for example, `wgpu::Color::TRANSPARENT` for a dedicated
+    /// overlay target) clears the target in the first onscreen render pass—or
+    /// in an empty clear pass at phase end when no batches drew—avoiding a
+    /// separate pre-clear submission.
+    pub fn set_onscreen_clear(&mut self, color: Option<wgpu::Color>) {
+        self.onscreen_clear = color;
     }
 
     /// The `wgpu::Texture` behind `handle`, including a render target's
@@ -1731,10 +1751,18 @@ impl WgpuRenderDevice {
         );
         self.phase = FramePhase::Onscreen;
         self.onscreen_stencil_cleared = false;
+        self.onscreen_color_cleared = false;
     }
 
-    /// Ends the onscreen phase and submits its command encoder.
-    pub fn end_onscreen_render(&mut self) {
+    /// Ends the onscreen phase and returns its recorded command encoder without
+    /// submitting it, so a host can batch it into a single `queue.submit` with
+    /// other work (or hand it to a submit thread).
+    ///
+    /// All per-phase uniform and geometry writes have already been enqueued via
+    /// `queue.write_buffer`, so the caller must submit the returned encoder
+    /// before the next `begin_offscreen_render` or `begin_onscreen_render`,
+    /// which resets and rewrites those buffers.
+    pub fn finish_onscreen_render(&mut self) -> Option<wgpu::CommandEncoder> {
         // See `begin_offscreen_render`.
         if self.phase != FramePhase::Onscreen {
             warn!(
@@ -1744,10 +1772,39 @@ impl WgpuRenderDevice {
         }
         self.pass = None;
         self.uniforms.flush(&self.queue);
-        if let Some(encoder) = self.encoder.take() {
+        if let (Some(color), Some(view), Some(encoder)) = (
+            self.onscreen_clear.filter(|_| !self.onscreen_color_cleared),
+            self.target_view.as_ref(),
+            self.encoder.as_mut(),
+        ) {
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("noesis_wgpu onscreen clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.onscreen_color_cleared = true;
+        }
+        let encoder = self.encoder.take();
+        self.phase = FramePhase::Idle;
+        encoder
+    }
+
+    /// Ends the onscreen phase and submits its command encoder.
+    pub fn end_onscreen_render(&mut self) {
+        if let Some(encoder) = self.finish_onscreen_render() {
             self.queue.submit(Some(encoder.finish()));
         }
-        self.phase = FramePhase::Idle;
     }
 
     /// Makes `handle` the target of the offscreen draws that follow. Its
@@ -2049,7 +2106,7 @@ impl WgpuRenderDevice {
         };
         let (vs_offset, ps_offset, ps1_offset) = self.upload_uniforms(batch, ps1);
 
-        let (target, target_view, scissor, full, stencil_view) =
+        let (target, target_view, scissor, full, stencil_view, clear_color) =
             if self.phase == FramePhase::Offscreen {
                 let Some(handle) = self.current_rt else {
                     return Err(SkippedDraw::Protocol);
@@ -2068,15 +2125,29 @@ impl WgpuRenderDevice {
                     scissor,
                     (0, 0, rt.width, rt.height),
                     stencil,
+                    None,
                 )
             } else {
                 self.onscreen_stencil_cleared = true;
+                let clear_color = if self.onscreen_color_cleared {
+                    None
+                } else {
+                    self.onscreen_color_cleared = true;
+                    self.onscreen_clear
+                };
                 let Some(view) = self.target_view.as_ref() else {
                     return Err(SkippedDraw::Protocol);
                 };
                 let stencil = self.onscreen_stencil.as_ref().map(|s| &s.view);
                 // Onscreen draws never set a scissor, so the full rect is not needed.
-                (PassTarget::Onscreen, view, None, (0, 0, 0, 0), stencil)
+                (
+                    PassTarget::Onscreen,
+                    view,
+                    None,
+                    (0, 0, 0, 0),
+                    stencil,
+                    clear_color,
+                )
             };
 
         let pipeline = self.pipelines.get(key);
@@ -2086,7 +2157,9 @@ impl WgpuRenderDevice {
         let ps_bg = &self.uniforms.ps_bind_group;
         let paint_bg = &self.texture_groups[&paint_key];
         let image_bg = &self.texture_groups[&image_key];
-        let reuse = !clear_stencil && self.pass.as_ref().is_some_and(|open| open.target == target);
+        let reuse = !clear_stencil
+            && clear_color.is_none()
+            && self.pass.as_ref().is_some_and(|open| open.target == target);
         if !reuse {
             self.pass = None;
             let Some(encoder) = self.encoder.as_mut() else {
@@ -2117,7 +2190,7 @@ impl WgpuRenderDevice {
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
+                            load: clear_color.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear),
                             store: wgpu::StoreOp::Store,
                         },
                     })],

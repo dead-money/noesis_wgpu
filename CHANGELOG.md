@@ -6,6 +6,15 @@ pre-1.0, any `0.x` release may contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- `WgpuRenderDevice::set_onscreen_clear` to clear the onscreen target inside the
+  first onscreen render pass (or an empty clear pass if no batches drew),
+  avoiding a separate pre-clear submission for overlay targets.
+- `WgpuRenderDevice::finish_onscreen_render` to return the onscreen phase's
+  `wgpu::CommandEncoder` without submitting it so hosts can batch UI submission
+  with their own frame encoder.
+
 ## [0.3.0] - 2026-10-28
 
 ### Changed
